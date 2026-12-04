@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Run from a checkout or a symlink on PATH.
+set -u
+source_path=${BASH_SOURCE[0]}
+while [[ -L "$source_path" ]]; do
+  target=$(readlink "$source_path") || exit 1
+  if [[ "$target" = /* ]]; then source_path=$target; else source_path=$(dirname "$source_path")/$target; fi
+done
+dir=$(cd -P "$(dirname "$source_path")" && pwd) || exit 1
+port=${ABOUT_TOP_PORT:-8765}
+if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+  echo "ABOUT_TOP_PORT must be a port between 1 and 65535." >&2
+  exit 2
+fi
+url="http://127.0.0.1:$port"
+pidfile="$dir/.about-top-$port.pid"
+log="$dir/about-top-$port.log"
+
+# Check the live server before using a saved PID.
+running() {
+  [[ -r "$pidfile" ]] || return 1
+  read -r pid instance < "$pidfile" || return 1
+  [[ "$instance" =~ ^[[:xdigit:]]{32}$ ]] || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 ]] || return 1
+  [[ "$(curl --disable --noproxy '*' -fsS --max-time 1 "$url/health" 2>/dev/null)" == "about-top $pid $instance" ]]
+}
+
+# Use an existing login item only when it belongs to this checkout and default port.
+agent="$HOME/Library/LaunchAgents/local.about-top.plist"
+service="gui/$(id -u)/local.about-top"
+use_agent() {
+  [[ "$OSTYPE" == darwin* && "$port" == 8765 && -f "$agent" ]] &&
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$agent" 2>/dev/null)" == "$dir/server.py" ]]
+}
+
+case "${1:-}" in
+  status) if running; then echo "running at $url"; else echo "not running"; fi; exit ;;
+  stop)
+    if use_agent && launchctl print "$service" >/dev/null 2>&1; then
+      launchctl bootout "$service" || exit 1
+    elif running; then
+      kill "$pid" || exit 1
+    else
+      echo "about:top is not running"; exit 0
+    fi
+    echo "about:top stopped"; exit ;;
+  ""|start) ;;
+  *) echo "Usage: about-top [start|status|stop]" >&2; exit 2 ;;
+esac
+
+if ! command -v curl >/dev/null; then echo "Install curl to run about:top." >&2; exit 1; fi
+if ! running; then
+  if use_agent; then
+    launchctl print "$service" >/dev/null 2>&1 || launchctl bootstrap "gui/$(id -u)" "$agent" || exit 1
+  else
+    python="$dir/.venv/bin/python"
+    if [[ ! -x "$python" ]]; then python=python3; fi
+    if ! "$python" -c 'import psutil' 2>/dev/null; then echo "Install Python 3 and the dependencies in requirements.txt (see README.md)." >&2; exit 1; fi
+    nohup "$python" "$dir/server.py" </dev/null >"$log" 2>&1 &
+    child=$!
+  fi
+  for ((i=0; i<40; i++)); do
+    running && break
+    if [[ -n "${child:-}" ]] && ! kill -0 "$child" 2>/dev/null; then break; fi
+    sleep 0.2
+  done
+  if ! running; then echo "about:top could not start on port $port. Check the port and server log ($log for manual starts)." >&2; exit 1; fi
+fi
+echo "running at $url"
+if [[ "${1:-}" != start ]]; then
+  if [[ "$OSTYPE" == darwin* ]]; then open "$url"
+  elif command -v xdg-open >/dev/null; then xdg-open "$url"
+  fi
+fi
